@@ -1,0 +1,424 @@
+# Gatekeeper CI - shared security and quality jobs for GitLab
+#
+# Author  : 𝒲𝒾𝒿𝒶𝓎𝒶𝒹𝒾 𝒮𝒶𝓅𝓊𝓉𝓇𝒶
+# Version : 1.0.0
+# License : MIT
+#
+#   gatekeeper-secret-scan : Gitleaks   - secrets committed to git (password, token, key)
+#   gatekeeper-dep-scan    : Trivy fs   - dependencies with known CVEs (lockfiles), plus a
+#                                         license report and an SBOM artifact (gl-sbom.cdx.json)
+#   gatekeeper-sast        : Semgrep    - risky code patterns (injection, eval, weak crypto)
+#   gatekeeper-repo-hygiene: shell      - committed .env files, binaries, large files, IDE/build
+#                                         output folders, leftover merge-conflict markers
+#   gatekeeper-iac-scan    : Trivy config - Dockerfile / Kubernetes / Compose / Terraform / Helm
+#                                         misconfiguration (root user, secrets in ENV, ...)
+#   gatekeeper-code-quality: Lizard + jscpd - complex/long functions, too many parameters and
+#                                         copy-pasted code; shown in the merge request
+#                                         Code Quality widget
+# Self-managed GitLab CE/Free does not show security reports in merge requests, so each job
+# fails the pipeline itself when it finds something (or only warns, see modes).
+#
+# Use in a project's .gitlab-ci.yml (pin a release tag, do not track main):
+#   include:
+#     - remote: 'https://raw.githubusercontent.com/PutraAdiJaya/gatekeeper-ci/v1.0.0/gitlab/security.gitlab-ci.yml'
+#   # or, if you mirrored this repo into your own GitLab:
+#   include:
+#     - project: 'your-group/gatekeeper-ci'
+#       ref: v1.0.0
+#       file: 'gitlab/security.gitlab-ci.yml'
+#
+# Per-project switches (Settings > CI/CD > Variables, or the project's `variables:`):
+#   GATEKEEPER_DISABLED = "true"           skip all jobs of this template
+#   GATEKEEPER_MR_PIPELINES = "true"       the project uses merge request pipelines:
+#                                          scan in the MR pipeline, not the branch one
+#   GATEKEEPER_GITLEAKS_MODE = block | warn   default block
+#   GATEKEEPER_DEPSCAN_MODE  = block | warn   default warn
+#   GATEKEEPER_SAST_MODE     = block | warn   default warn
+#   GATEKEEPER_DEPSCAN_SEVERITY = HIGH,CRITICAL   severities that fail the dependency scan
+#   GATEKEEPER_SAST_SEVERITY = ERROR       Semgrep severities that fail the job, comma-separated
+#                                          (e.g. ERROR,WARNING; each level matches exactly)
+#   GATEKEEPER_SEMGREP_CONFIG = p/default  Semgrep ruleset (registry name or repo file)
+#   GATEKEEPER_LICENSE_SEVERITY = HIGH,CRITICAL   license classes listed in the report (never fails)
+#   GATEKEEPER_HYGIENE_MODE  = block | warn   default warn
+#   GATEKEEPER_HYGIENE_MAX_FILE_MB = 5     tracked files above this size are reported
+#   GATEKEEPER_HYGIENE_BINARY_EXT = "exe dll ..."   extensions treated as committed binaries
+#   GATEKEEPER_IAC_MODE      = block | warn   default warn
+#   GATEKEEPER_IAC_SEVERITY  = HIGH,CRITICAL  misconfiguration severities that fail the job
+#   GATEKEEPER_QUALITY_MODE  = report | block default report (never fails; MR widget only)
+#   GATEKEEPER_QUALITY_MAX_CCN = 15        cyclomatic complexity limit per function
+#   GATEKEEPER_QUALITY_MAX_FUNC_LINES = 100   function length limit (named functions)
+#   GATEKEEPER_QUALITY_MAX_PARAMS = 6      parameter count limit
+#   GATEKEEPER_QUALITY_DUP_MIN_LINES = 15  minimum size of a reported duplicate block
+# Allowlists live in the project repo: .gitleaks.toml / .gitleaksignore,
+# .trivyignore (CVE and misconfiguration IDs), .semgrepignore, `# nosemgrep`
+# comments, .gatekeeper-hygiene-ignore (one glob per line, e.g. tools/*.exe) and
+# .gatekeeper-quality-ignore (code quality, e.g. public/pdfjs/**).
+#
+# Scan scope: secrets and SAST check only the new commits/changes in merge
+# requests and pushes; scheduled, manual (web) and API pipelines scan the whole
+# repository. Dependency, license, hygiene and IaC checks always look at the
+# whole current tree.
+
+variables:
+  GATEKEEPER_TEMPLATE_VERSION: "1.0.0"
+  GATEKEEPER_MR_PIPELINES: "false"
+  GATEKEEPER_GITLEAKS_MODE: "block"
+  GATEKEEPER_DEPSCAN_MODE: "warn"
+  GATEKEEPER_SAST_MODE: "warn"
+  GATEKEEPER_DEPSCAN_SEVERITY: "HIGH,CRITICAL"
+  GATEKEEPER_SAST_SEVERITY: "ERROR"
+  GATEKEEPER_SEMGREP_CONFIG: "p/default"
+  GATEKEEPER_LICENSE_SEVERITY: "HIGH,CRITICAL"
+  GATEKEEPER_HYGIENE_MODE: "warn"
+  GATEKEEPER_HYGIENE_MAX_FILE_MB: "5"
+  GATEKEEPER_HYGIENE_BINARY_EXT: "exe dll lib so dylib a o obj pdb msi jar war ear class pyc zip 7z rar tar gz tgz iso dmg apk ipa"
+  GATEKEEPER_IAC_MODE: "warn"
+  GATEKEEPER_IAC_SEVERITY: "HIGH,CRITICAL"
+  GATEKEEPER_QUALITY_MODE: "report"
+  GATEKEEPER_QUALITY_MAX_CCN: "15"
+  GATEKEEPER_QUALITY_MAX_FUNC_LINES: "100"
+  GATEKEEPER_QUALITY_MAX_PARAMS: "6"
+  GATEKEEPER_QUALITY_DUP_MIN_LINES: "15"
+
+# When the jobs are skipped. MR pipelines are opt-in so that a project without
+# them does not get a second, security-only pipeline for every push.
+.gatekeeper-scope-rules:
+  - if: $GATEKEEPER_DISABLED == "true" || $CI_PIPELINE_SOURCE == "parent_pipeline"
+    when: never
+  - if: $CI_PIPELINE_SOURCE == "merge_request_event" && $GATEKEEPER_MR_PIPELINES != "true"
+    when: never
+  - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS && $GATEKEEPER_MR_PIPELINES == "true"
+    when: never
+
+.gatekeeper-base:
+  stage: .pre
+  needs: []
+  interruptible: true
+  timeout: 15 minutes
+  before_script:
+    - echo "gatekeeper security template v${GATEKEEPER_TEMPLATE_VERSION}"
+
+# Shared shell snippet: sets GATEKEEPER_BASE to the commit to diff against,
+# or leaves it empty when the whole repository should be scanned.
+.gatekeeper-diff-base:
+  - |
+    git config --global --add safe.directory "$CI_PROJECT_DIR"
+    GATEKEEPER_BASE=""
+    ZERO=0000000000000000000000000000000000000000
+    case "$CI_PIPELINE_SOURCE" in
+      schedule|web|api) ;;
+      *)
+        if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ]; then
+          GATEKEEPER_BASE="$CI_MERGE_REQUEST_DIFF_BASE_SHA"
+        elif [ -n "${CI_COMMIT_BEFORE_SHA:-}" ] && [ "$CI_COMMIT_BEFORE_SHA" != "$ZERO" ] \
+             && git cat-file -e "${CI_COMMIT_BEFORE_SHA}^{commit}" 2>/dev/null; then
+          GATEKEEPER_BASE="$CI_COMMIT_BEFORE_SHA"
+        elif [ -n "${CI_COMMIT_BRANCH:-}" ] && [ "$CI_COMMIT_BRANCH" != "$CI_DEFAULT_BRANCH" ] \
+             && git fetch -q origin "$CI_DEFAULT_BRANCH" 2>/dev/null; then
+          GATEKEEPER_BASE="$(git merge-base FETCH_HEAD HEAD 2>/dev/null || true)"
+        fi
+        ;;
+    esac
+    echo "gatekeeper: diff base = ${GATEKEEPER_BASE:-<none, scanning whole repository>}"
+
+gatekeeper-secret-scan:
+  extends: .gatekeeper-base
+  image:
+    name: zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - !reference [.gatekeeper-scope-rules]
+    - if: $GATEKEEPER_GITLEAKS_MODE == "warn"
+      allow_failure: true
+    - when: on_success
+  script:
+    - !reference [.gatekeeper-diff-base]
+    - |
+      if [ -n "$GATEKEEPER_BASE" ]; then
+        gitleaks git --redact --no-banner --verbose --log-opts="$GATEKEEPER_BASE..$CI_COMMIT_SHA" \
+          --report-format json --report-path gl-gitleaks.json .
+      else
+        gitleaks git --redact --no-banner --verbose \
+          --report-format json --report-path gl-gitleaks.json .
+      fi
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [gl-gitleaks.json]
+
+gatekeeper-dep-scan:
+  extends: .gatekeeper-base
+  image:
+    name: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "1"
+    TRIVY_NO_PROGRESS: "true"
+    # Do not query Maven Central (or other package APIs) while reading pom.xml etc.:
+    # many parallel pipelines from one IP get 429 rate limits and the scan aborts.
+    # The vulnerability DB itself is still downloaded.
+    TRIVY_OFFLINE_SCAN: "true"
+  # No cache on purpose: the unpacked vulnerability DB is ~1.8 GB, which is
+  # slower to zip/unzip per project than downloading it fresh (~20 s).
+  rules:
+    - !reference [.gatekeeper-scope-rules]
+    - if: $GATEKEEPER_DEPSCAN_MODE != "block"
+      allow_failure: true
+    - when: on_success
+  script:
+    - |
+      set +e
+      trivy fs --scanners vuln --ignore-unfixed --severity "$GATEKEEPER_DEPSCAN_SEVERITY" --exit-code 1 \
+        --format json --output gl-trivy-deps.json .
+      VULN_RC=$?
+      if [ -f gl-trivy-deps.json ]; then
+        trivy convert --format table gl-trivy-deps.json
+      else
+        echo "gatekeeper: ERROR - the dependency scan did not complete (see the message above)."
+        echo "gatekeeper: this is a scan error, not a vulnerability finding."
+      fi
+      echo "gatekeeper: license report ($GATEKEEPER_LICENSE_SEVERITY) - informational, does not fail the job"
+      trivy fs --scanners license --severity "$GATEKEEPER_LICENSE_SEVERITY" --format table .
+      echo "gatekeeper: writing SBOM gl-sbom.cdx.json (CycloneDX)"
+      trivy fs --format cyclonedx --output gl-sbom.cdx.json .
+      exit $VULN_RC
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [gl-trivy-deps.json, gl-sbom.cdx.json]
+
+gatekeeper-sast:
+  extends: .gatekeeper-base
+  image:
+    name: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+    SEMGREP_SEND_METRICS: "off"
+    SEMGREP_ENABLE_VERSION_CHECK: "0"
+  rules:
+    - !reference [.gatekeeper-scope-rules]
+    - if: $GATEKEEPER_SAST_MODE != "block"
+      allow_failure: true
+    - when: on_success
+  script:
+    # The image sets SEMGREP_IN_DOCKER, which makes Semgrep demand code in /src.
+    - unset SEMGREP_IN_DOCKER
+    - !reference [.gatekeeper-diff-base]
+    - |
+      SEV_ARGS=""
+      for s in $(echo "$GATEKEEPER_SAST_SEVERITY" | tr ',' ' '); do SEV_ARGS="$SEV_ARGS --severity $s"; done
+      semgrep scan --config "$GATEKEEPER_SEMGREP_CONFIG" --metrics=off --error $SEV_ARGS \
+        ${GATEKEEPER_BASE:+--baseline-commit "$GATEKEEPER_BASE"} \
+        --json-output gl-semgrep.json
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [gl-semgrep.json]
+
+# Reuses the Gitleaks image (already pulled; it has git and busybox).
+gatekeeper-repo-hygiene:
+  extends: .gatekeeper-base
+  image:
+    name: zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "1"
+  rules:
+    - !reference [.gatekeeper-scope-rules]
+    - if: $GATEKEEPER_HYGIENE_MODE != "block"
+      allow_failure: true
+    - when: on_success
+  script:
+    - |
+      # The runner uses `set -eo pipefail`; greps that find nothing (exit 1) are
+      # normal here, so turn that off and decide the exit code at the end.
+      set +e
+      set +o pipefail 2>/dev/null || true
+      git config --global --add safe.directory "$CI_PROJECT_DIR"
+      TAB="$(printf '\t')"
+      MAX_BYTES=$(( ${GATEKEEPER_HYGIENE_MAX_FILE_MB:-5} * 1048576 ))
+      IGN=.gatekeeper-hygiene-ignore
+      T=$(mktemp -d)
+      : > gl-hygiene.txt
+      git ls-files -z | xargs -0 -r stat -c '%s %n' 2>/dev/null > "$T/sizes"
+      awk -v max="$MAX_BYTES" -v exts=" ${GATEKEEPER_HYGIENE_BINARY_EXT} " '
+      {
+        size = $1; path = substr($0, index($0, " ") + 1); low = tolower(path)
+        n = split(low, parts, "/"); base = parts[n]
+        if (("/" low) ~ /\/(\.vs|\.idea|node_modules|__pycache__)\// || ("/" low) ~ /\/(bin|obj)\/(debug|release)\// \
+            || base ~ /^(\.ds_store|thumbs\.db)$/) { print "ide-or-build-output\t" path; next }
+        if (base ~ /^\.env(\..+)?$/ && base !~ /\.(example|sample|template|dist)$/) { print "env-file\t" path; next }
+        if (index(base, ".") > 0 && low !~ /gradle-wrapper\.jar$/) {
+          m = split(base, e, "."); if (index(exts, " " e[m] " ") > 0) { print "binary-file\t" path; next }
+        }
+        if (size + 0 > max + 0) printf "large-file\t%s\t%.1f MB\n", path, size / 1048576
+      }' "$T/sizes" > "$T/flagged"
+      git grep -I -l -E '^(<<<<<<<|>>>>>>>)( |$)' 2>/dev/null | sed 's/^/conflict-marker\t/' >> "$T/flagged"
+      if [ -f "$IGN" ]; then grep -v -E '^[[:space:]]*(#|$)' "$IGN" > "$T/ign" || true; else : > "$T/ign"; fi
+      while IFS="$TAB" read -r cat path extra; do
+        skip=0
+        while IFS= read -r pat; do case "$path" in $pat) skip=1; break ;; esac; done < "$T/ign"
+        [ "$skip" = 1 ] || printf '%s\t%s\t%s\n' "$cat" "$path" "$extra" >> gl-hygiene.txt
+      done < "$T/flagged"
+      total=$(wc -l < gl-hygiene.txt | tr -d ' ')
+      echo "gatekeeper: repository hygiene - $(wc -l < "$T/sizes" | tr -d ' ') tracked files checked, $total finding(s)"
+      for c in env-file binary-file large-file ide-or-build-output conflict-marker; do
+        cnt=$(grep -c "^$c$TAB" gl-hygiene.txt || true)
+        [ "$cnt" -gt 0 ] || continue
+        echo "== $c ($cnt)"
+        grep "^$c$TAB" gl-hygiene.txt | head -n 25 | awk -F '\t' '{ printf "   %s %s\n", $2, $3 }'
+        [ "$cnt" -le 25 ] || echo "   ... and $((cnt - 25)) more (see gl-hygiene.txt artifact)"
+      done
+      rm -rf "$T"
+      [ "$total" -eq 0 ]
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [gl-hygiene.txt]
+
+gatekeeper-iac-scan:
+  extends: .gatekeeper-base
+  image:
+    name: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "1"
+    TRIVY_NO_PROGRESS: "true"
+  rules:
+    - !reference [.gatekeeper-scope-rules]
+    - if: $GATEKEEPER_IAC_MODE != "block"
+      allow_failure: true
+    - when: on_success
+  script:
+    # --skip-check-update: use the checks bundled with this pinned Trivy version
+    # (no download, same result on every runner).
+    - trivy config --skip-check-update --severity "$GATEKEEPER_IAC_SEVERITY" --exit-code 1
+        --format json --output gl-trivy-iac.json .
+  after_script:
+    - test -f gl-trivy-iac.json && trivy convert --format table gl-trivy-iac.json || true
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths: [gl-trivy-iac.json]
+
+# Lizard (complexity, function length, parameters) + jscpd (copy-paste detection).
+# Writes a Code Quality report: GitLab shows the findings that are new compared
+# with the target branch in the merge request widget. Report-only by default.
+gatekeeper-code-quality:
+  extends: .gatekeeper-base
+  image:
+    name: node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "1"
+    LIZARD_VERSION: "1.26.1"
+    JSCPD_VERSION: "5.4.3"
+  rules:
+    - !reference [.gatekeeper-scope-rules]
+    - if: $GATEKEEPER_QUALITY_MODE != "block"
+      allow_failure: true
+    - when: on_success
+  script:
+    - |
+      # The runner uses `set -eo pipefail`; this script decides its own exit code.
+      set +e
+      set +o pipefail 2>/dev/null || true
+      apk add --no-cache -q python3 py3-pip >/dev/null 2>&1
+      pip install -q --break-system-packages --disable-pip-version-check "lizard==${LIZARD_VERSION}" >/dev/null 2>&1
+      npm install -g --silent --no-audit --no-fund "jscpd@${JSCPD_VERSION}" >/dev/null 2>&1
+      echo "gatekeeper: lizard $(lizard --version 2>/dev/null), jscpd $(jscpd --version 2>/dev/null)"
+      # Folders and generated/vendored files that are not the team's own code.
+      export GATEKEEPER_Q_DIRS="node_modules vendor dist build target out bin obj coverage .next .nuxt __pycache__ .venv venv .git Migrations migrations"
+      export GATEKEEPER_Q_GEN="*.min.js *.bundle.js *.min.css *.map *.Designer.cs *.designer.cs *.g.cs *.g.i.cs *.pb.go *_pb2.py *_pb2_grpc.py *.generated.* *.properties"
+      set -f
+      LX=""; JX=""
+      for d in $GATEKEEPER_Q_DIRS; do LX="$LX -x ./$d/* -x */$d/*"; JX="${JX:+$JX,}**/$d/**"; done
+      for g in $GATEKEEPER_Q_GEN; do LX="$LX -x */$g"; JX="$JX,**/$g"; done
+      JX="$JX,**/*.lock,**/package-lock.json,**/yarn.lock,**/pnpm-lock.yaml,**/*.svg,**/*.json,**/*.md,**/*.yml,**/*.yaml,**/*.xml"
+      # Project-specific exclusions: one glob per line in .gatekeeper-quality-ignore (e.g. public/pdfjs/**)
+      export GATEKEEPER_Q_USER=""
+      if [ -f .gatekeeper-quality-ignore ]; then
+        for p in $(grep -v -E '^[[:space:]]*(#|$)' .gatekeeper-quality-ignore); do
+          p="${p#./}"; p="${p#/}"
+          GATEKEEPER_Q_USER="$GATEKEEPER_Q_USER $p"
+          LX="$LX -x ./$(echo "$p" | sed 's#\*\*#*#g')"; JX="$JX,$p"
+        done
+        echo "gatekeeper: .gatekeeper-quality-ignore patterns:$GATEKEEPER_Q_USER"
+      fi
+      lizard --csv $LX . > .gatekeeper-lizard.csv 2>/dev/null
+      set +f
+      echo "gatekeeper: lizard analysed $(wc -l < .gatekeeper-lizard.csv | tr -d ' ') functions"
+      jscpd --silent --reporters json --output .gatekeeper-jscpd --min-lines "${GATEKEEPER_QUALITY_DUP_MIN_LINES:-15}" \
+        --min-tokens 70 --ignore "$JX" . >/dev/null 2>&1
+      python3 - <<'PY'
+      import csv, fnmatch, hashlib, json, os, sys
+      ccn_max = int(os.environ.get("GATEKEEPER_QUALITY_MAX_CCN", "15"))
+      len_max = int(os.environ.get("GATEKEEPER_QUALITY_MAX_FUNC_LINES", "100"))
+      par_max = int(os.environ.get("GATEKEEPER_QUALITY_MAX_PARAMS", "6"))
+      skip = [f"*/{d}/*" for d in os.environ.get("GATEKEEPER_Q_DIRS", "").split()]
+      skip += [f"*/{g}" for g in os.environ.get("GATEKEEPER_Q_GEN", "").split()]
+      skip += ["./" + p.replace("**", "*") for p in os.environ.get("GATEKEEPER_Q_USER", "").split()]
+      def ignored(path):
+          p = "./" + (path[2:] if path.startswith("./") else path)
+          return any(fnmatch.fnmatch(p, s) for s in skip)
+      issues = []
+      def add(check, desc, path, line, sev, key, other=None):
+          if ignored(path) or (other and ignored(other)):
+              return
+          path = path[2:] if path.startswith("./") else path
+          fp = hashlib.md5(f"{check}|{path}|{key}".encode()).hexdigest()
+          issues.append({"type": "issue", "check_name": check, "description": desc, "categories": ["Complexity" if check != "duplication" else "Duplication"],
+                         "severity": sev, "fingerprint": fp, "location": {"path": path, "lines": {"begin": int(line)}}})
+      try:
+          rows = list(csv.reader(open(".gatekeeper-lizard.csv", encoding="utf-8", errors="replace")))
+      except FileNotFoundError:
+          rows = []
+      for r in rows:
+          if len(r) < 11:
+              continue
+          try:
+              nloc, ccn, _tok, params, length = (int(x) for x in r[:5])
+          except ValueError:
+              continue
+          path, func, start = r[6], r[7], r[9]
+          if func == "*global*":  # Lizard's pseudo-function for code outside functions
+              continue
+          if ccn > ccn_max:
+              sev = "critical" if ccn > ccn_max * 3 else "major" if ccn > ccn_max * 2 else "minor"
+              add("complexity", f"Function '{func}' has cyclomatic complexity {ccn} (limit {ccn_max})", path, start, sev, f"ccn|{func}")
+          if length > len_max and not func.startswith("(anonymous)"):
+              add("function-length", f"Function '{func}' is {length} lines long (limit {len_max})", path, start, "minor", f"len|{func}")
+          if params > par_max:
+              add("parameter-count", f"Function '{func}' has {params} parameters (limit {par_max})", path, start, "minor", f"par|{func}")
+      try:
+          dup = json.load(open(".gatekeeper-jscpd/jscpd-report.json", encoding="utf-8")).get("duplicates", [])
+      except (FileNotFoundError, ValueError):
+          dup = []
+      for d in dup:
+          a, b, lines = d.get("firstFile", {}), d.get("secondFile", {}), d.get("lines", 0)
+          an = a.get("name", "?"); bn = b.get("name", "?")
+          a_start = a.get("start", a.get("startLoc", {}).get("line", 1)); b_start = b.get("start", b.get("startLoc", {}).get("line", 1))
+          sev = "major" if lines >= 50 else "minor"
+          add("duplication", f"{lines} duplicated lines, also in {bn}:{b_start}", an, a_start, sev, f"dup|{bn}|{lines}", other=bn)
+      json.dump(issues, open("gl-code-quality-report.json", "w"), indent=1)
+      by = {}
+      for i in issues:
+          by[i["check_name"]] = by.get(i["check_name"], 0) + 1
+      print(f"gatekeeper: code quality - {len(issues)} issue(s) {json.dumps(by)}")
+      for i in sorted(issues, key=lambda x: ["critical", "major", "minor", "info"].index(x["severity"]))[:15]:
+          print(f"   [{i['severity']}] {i['location']['path']}:{i['location']['lines']['begin']} {i['description']}")
+      if len(issues) > 15:
+          print(f"   ... and {len(issues) - 15} more (see gl-code-quality-report.json / merge request widget)")
+      PY
+      rm -rf .gatekeeper-lizard.csv .gatekeeper-jscpd
+      if [ "${GATEKEEPER_QUALITY_MODE:-report}" = "block" ] && [ "$(grep -c '"check_name"' gl-code-quality-report.json)" -gt 0 ]; then exit 1; fi
+      exit 0
+  artifacts:
+    when: always
+    expire_in: 14 days
+    reports:
+      codequality: gl-code-quality-report.json
+    paths: [gl-code-quality-report.json]

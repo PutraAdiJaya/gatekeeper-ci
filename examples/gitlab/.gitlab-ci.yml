@@ -1,0 +1,28 @@
+# Example: using Gatekeeper CI in a GitLab project (GitLab.com or self-managed).
+# Copy this file to the root of your project as `.gitlab-ci.yml`
+# (or merge the `include:` block into the one you already have).
+
+include:
+  # Option A (simplest): load the template straight from GitHub. Pin a release tag.
+  - remote: 'https://raw.githubusercontent.com/PutraAdiJaya/gatekeeper-ci/v1.0.0/gitlab/security.gitlab-ci.yml'
+
+  # Option B: mirror this repo into your own GitLab, then include it by project path.
+  #   Works on air-gapped instances, and the file is reviewed inside your own GitLab.
+  #   The user running the pipeline needs read access to that project.
+  # - project: 'your-group/gatekeeper-ci'
+  #   ref: v1.0.0
+  #   file: 'gitlab/security.gitlab-ci.yml'
+
+variables:
+  # Only if your project runs merge request pipelines (rules with merge_request_event):
+  GATEKEEPER_MR_PIPELINES: "true"
+
+  # Optional tuning (defaults shown in the template header):
+  # GATEKEEPER_GITLEAKS_MODE: "block"     # secrets fail the pipeline
+  # GATEKEEPER_DEPSCAN_MODE: "warn"       # set "block" once old CVEs are cleaned up
+  # GATEKEEPER_SAST_MODE: "warn"
+  # GATEKEEPER_QUALITY_MODE: "report"
+
+# Your own stages and jobs continue below. The Gatekeeper jobs run in the `.pre` stage,
+# in parallel, before everything else.
+stages: [build, test]

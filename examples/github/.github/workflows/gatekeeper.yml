@@ -1,0 +1,131 @@
+# Gatekeeper CI for GitHub Actions
+# Copy to `.github/workflows/gatekeeper.yml` in your repository.
+#
+# Runs the same pinned tools as the GitLab template: Gitleaks, Trivy (dependencies,
+# licenses, SBOM, IaC) and Semgrep. Modes follow the same idea:
+#   block = a finding fails the job, warn = a finding is printed but the job passes.
+# Change a mode in Settings > Secrets and variables > Actions > Variables
+# (GATEKEEPER_GITLEAKS_MODE, GATEKEEPER_DEPSCAN_MODE, GATEKEEPER_SAST_MODE, GATEKEEPER_IAC_MODE),
+# or edit the defaults in the `env:` block below.
+#
+# Not included here (GitLab template only): repo-hygiene and code-quality jobs.
+
+name: gatekeeper
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1"      # weekly full scan (whole history), Monday 03:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  GATEKEEPER_GITLEAKS_MODE: ${{ vars.GATEKEEPER_GITLEAKS_MODE || 'block' }}
+  GATEKEEPER_DEPSCAN_MODE: ${{ vars.GATEKEEPER_DEPSCAN_MODE || 'warn' }}
+  GATEKEEPER_SAST_MODE: ${{ vars.GATEKEEPER_SAST_MODE || 'warn' }}
+  GATEKEEPER_IAC_MODE: ${{ vars.GATEKEEPER_IAC_MODE || 'warn' }}
+  GATEKEEPER_DEPSCAN_SEVERITY: ${{ vars.GATEKEEPER_DEPSCAN_SEVERITY || 'HIGH,CRITICAL' }}
+  GATEKEEPER_IAC_SEVERITY: ${{ vars.GATEKEEPER_IAC_SEVERITY || 'HIGH,CRITICAL' }}
+  GATEKEEPER_SAST_SEVERITY: ${{ vars.GATEKEEPER_SAST_SEVERITY || 'ERROR' }}
+  GATEKEEPER_SEMGREP_CONFIG: ${{ vars.GATEKEEPER_SEMGREP_CONFIG || 'p/default' }}
+  GITLEAKS_IMAGE: zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+  TRIVY_IMAGE: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+  SEMGREP_IMAGE: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Gitleaks
+        run: |
+          # Pull requests: only the commits of the PR. Push/schedule/manual: whole history.
+          OPTS=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            OPTS="--log-opts=${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          fi
+          rc=0
+          docker run --rm -v "$PWD:/repo" -w /repo \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/repo \
+            "$GITLEAKS_IMAGE" git --redact --no-banner --verbose $OPTS . || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$GATEKEEPER_GITLEAKS_MODE" = "warn" ]; then
+            echo "::warning::gatekeeper: secrets found (mode=warn, job not failed)"; rc=0
+          fi
+          exit $rc
+
+  dep-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Trivy (vulnerabilities, licenses, SBOM)
+        run: |
+          T="docker run --rm -v $PWD:/repo -w /repo -e TRIVY_NO_PROGRESS=true -e TRIVY_OFFLINE_SCAN=true $TRIVY_IMAGE"
+          rc=0
+          $T fs --scanners vuln --ignore-unfixed --severity "$GATEKEEPER_DEPSCAN_SEVERITY" --exit-code 1 . || rc=$?
+          echo "gatekeeper: license report (informational, never fails)"
+          $T fs --scanners license --severity HIGH,CRITICAL --format table . || true
+          $T fs --format cyclonedx --output gatekeeper-sbom.cdx.json . || true
+          if [ "$rc" -ne 0 ] && [ "$GATEKEEPER_DEPSCAN_MODE" != "block" ]; then
+            echo "::warning::gatekeeper: vulnerable dependencies found (mode=warn, job not failed)"; rc=0
+          fi
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: gatekeeper-sbom
+          path: gatekeeper-sbom.cdx.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  sast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Semgrep
+        run: |
+          SEV=""; for s in $(echo "$GATEKEEPER_SAST_SEVERITY" | tr ',' ' '); do SEV="$SEV --severity $s"; done
+          BASE=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="--baseline-commit ${{ github.event.pull_request.base.sha }}"
+          fi
+          rc=0
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e SEMGREP_SEND_METRICS=off -e SEMGREP_ENABLE_VERSION_CHECK=0 \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            "$SEMGREP_IMAGE" semgrep scan --config "$GATEKEEPER_SEMGREP_CONFIG" --metrics=off --error $SEV $BASE || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$GATEKEEPER_SAST_MODE" != "block" ]; then
+            echo "::warning::gatekeeper: SAST findings (mode=warn, job not failed)"; rc=0
+          fi
+          exit $rc
+
+  iac-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Trivy config (Dockerfile, Kubernetes, Compose, Terraform, Helm)
+        run: |
+          rc=0
+          docker run --rm -v "$PWD:/repo" -w /repo -e TRIVY_NO_PROGRESS=true "$TRIVY_IMAGE" \
+            config --skip-check-update --severity "$GATEKEEPER_IAC_SEVERITY" --exit-code 1 . || rc=$?
+          if [ "$rc" -ne 0 ] && [ "$GATEKEEPER_IAC_MODE" != "block" ]; then
+            echo "::warning::gatekeeper: IaC misconfiguration (mode=warn, job not failed)"; rc=0
+          fi
+          exit $rc

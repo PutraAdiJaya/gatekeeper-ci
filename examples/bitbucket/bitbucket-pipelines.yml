@@ -1,0 +1,122 @@
+# Gatekeeper CI for Bitbucket Pipelines
+# Copy to `bitbucket-pipelines.yml` in the root of your repository
+# (or merge the `definitions:` and the steps into your existing file).
+#
+# Same pinned tools as the GitLab template: Gitleaks, Trivy (dependencies, licenses,
+# SBOM, IaC) and Semgrep. Modes work like this:
+#   block = a finding fails the step, warn = a finding is printed but the step passes.
+# Set modes as Repository variables (Repository settings > Pipelines > Repository variables):
+#   GATEKEEPER_GITLEAKS_MODE (default block), GATEKEEPER_DEPSCAN_MODE, GATEKEEPER_SAST_MODE,
+#   GATEKEEPER_IAC_MODE (default warn).
+#
+# Scope: pull-request pipelines scan only what the PR adds (secrets, SAST).
+# Branch pushes and the custom `full-scan` pipeline scan the whole history; schedule
+# `full-scan` weekly in Repository settings > Pipelines > Schedules.
+#
+# Not included here (GitLab template only): repo-hygiene and code-quality jobs.
+# Each step runs inside the scanner's own image, so no Docker service is needed.
+
+clone:
+  depth: full
+
+definitions:
+  steps:
+    - step: &gatekeeper-secret-scan
+        name: Gatekeeper - secret scan
+        image: zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+        max-time: 15
+        script:
+          - git config --global --add safe.directory "$BITBUCKET_CLONE_DIR"
+          - OPTS=""
+          - |
+            if [ -n "${BITBUCKET_PR_DESTINATION_BRANCH:-}" ]; then
+              git fetch -q origin "$BITBUCKET_PR_DESTINATION_BRANCH"
+              BASE=$(git merge-base "origin/$BITBUCKET_PR_DESTINATION_BRANCH" HEAD)
+              OPTS="--log-opts=$BASE..HEAD"
+            fi
+          - |
+            rc=0
+            gitleaks git --redact --no-banner --verbose $OPTS . || rc=$?
+            if [ "$rc" -ne 0 ] && [ "${GATEKEEPER_GITLEAKS_MODE:-block}" = "warn" ]; then
+              echo "gatekeeper: secrets found (mode=warn, step not failed)"; rc=0
+            fi
+            exit $rc
+
+    - step: &gatekeeper-dep-scan
+        name: Gatekeeper - dependency, license and SBOM scan
+        image: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+        max-time: 15
+        script:
+          - export TRIVY_NO_PROGRESS=true TRIVY_OFFLINE_SCAN=true
+          - |
+            rc=0
+            trivy fs --scanners vuln --ignore-unfixed --severity "${GATEKEEPER_DEPSCAN_SEVERITY:-HIGH,CRITICAL}" --exit-code 1 . || rc=$?
+            echo "gatekeeper: license report (informational, never fails)"
+            trivy fs --scanners license --severity HIGH,CRITICAL --format table . || true
+            trivy fs --format cyclonedx --output gatekeeper-sbom.cdx.json . || true
+            if [ "$rc" -ne 0 ] && [ "${GATEKEEPER_DEPSCAN_MODE:-warn}" != "block" ]; then
+              echo "gatekeeper: vulnerable dependencies found (mode=warn, step not failed)"; rc=0
+            fi
+            exit $rc
+        artifacts:
+          - gatekeeper-sbom.cdx.json
+
+    - step: &gatekeeper-sast
+        name: Gatekeeper - SAST (Semgrep)
+        image: semgrep/semgrep:1.187.0@sha256:0c8dfa7aa1ca8c50233ec9110e8cd88d139dedd603d56507493f74c6f4b3e062
+        max-time: 15
+        script:
+          - unset SEMGREP_IN_DOCKER
+          - export SEMGREP_SEND_METRICS=off SEMGREP_ENABLE_VERSION_CHECK=0
+          - git config --global --add safe.directory "$BITBUCKET_CLONE_DIR"
+          - |
+            SEV=""
+            for s in $(echo "${GATEKEEPER_SAST_SEVERITY:-ERROR}" | tr ',' ' '); do SEV="$SEV --severity $s"; done
+            BASE=""
+            if [ -n "${BITBUCKET_PR_DESTINATION_BRANCH:-}" ]; then
+              git fetch -q origin "$BITBUCKET_PR_DESTINATION_BRANCH"
+              BASE="--baseline-commit $(git merge-base "origin/$BITBUCKET_PR_DESTINATION_BRANCH" HEAD)"
+            fi
+            rc=0
+            semgrep scan --config "${GATEKEEPER_SEMGREP_CONFIG:-p/default}" --metrics=off --error $SEV $BASE || rc=$?
+            if [ "$rc" -ne 0 ] && [ "${GATEKEEPER_SAST_MODE:-warn}" != "block" ]; then
+              echo "gatekeeper: SAST findings (mode=warn, step not failed)"; rc=0
+            fi
+            exit $rc
+
+    - step: &gatekeeper-iac-scan
+        name: Gatekeeper - IaC scan
+        image: aquasec/trivy:0.76.2@sha256:8f6bb947dbc528902e11f2f5be52f7b519f6a39d5d148f41166f2040499768fb
+        max-time: 15
+        script:
+          - export TRIVY_NO_PROGRESS=true
+          - |
+            rc=0
+            trivy config --skip-check-update --severity "${GATEKEEPER_IAC_SEVERITY:-HIGH,CRITICAL}" --exit-code 1 . || rc=$?
+            if [ "$rc" -ne 0 ] && [ "${GATEKEEPER_IAC_MODE:-warn}" != "block" ]; then
+              echo "gatekeeper: IaC misconfiguration (mode=warn, step not failed)"; rc=0
+            fi
+            exit $rc
+
+pipelines:
+  pull-requests:
+    '**':
+      - parallel:
+          - step: *gatekeeper-secret-scan
+          - step: *gatekeeper-dep-scan
+          - step: *gatekeeper-sast
+          - step: *gatekeeper-iac-scan
+  branches:
+    main:
+      - parallel:
+          - step: *gatekeeper-secret-scan
+          - step: *gatekeeper-dep-scan
+          - step: *gatekeeper-sast
+          - step: *gatekeeper-iac-scan
+  custom:
+    full-scan:
+      - parallel:
+          - step: *gatekeeper-secret-scan
+          - step: *gatekeeper-dep-scan
+          - step: *gatekeeper-sast
+          - step: *gatekeeper-iac-scan
